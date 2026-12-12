@@ -27,7 +27,7 @@ export async function fetchBytes(url, { timeoutMs = 60000, onLog } = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, { signal: controller.signal, redirect: 'follow' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
+    if (!resp.ok) throw Object.assign(new Error(`HTTP ${resp.status} for ${url}`), { status: resp.status });
     return Buffer.from(await resp.arrayBuffer());
   } finally {
     clearTimeout(timer);
@@ -42,12 +42,19 @@ export function parseCharIdFromHtml(html) {
   return match ? match[1] : null;
 }
 
-export function parseSpineDataFromHtml(html) {
+export function parseSpineDataFromHtml(html, { enemyOnly = false } = {}) {
   // PRTS 敌人页（及部分角色页）把模型元数据内嵌在
   // <span id="SPINEDATA" type="json" class="...">{prefix,name,skin}</span> 中。
-  const match = String(html).match(/<span\b[^>]*\bid="SPINEDATA"[^>]*>([\s\S]*?)<\/span>/i);
-  if (!match) return null;
-  const text = match[1]
+  const spans = String(html).matchAll(/<span\b[^>]*\bid="SPINEDATA"[^>]*>([\s\S]*?)<\/span>/gi);
+  for (const [, body] of spans) {
+    const parsed = parseSpineData(body);
+    if (parsed && (!enemyOnly || isEnemyKey(basename(parsed.prefix)))) return parsed;
+  }
+  return null;
+}
+
+function parseSpineData(body) {
+  const text = body
     .replace(/&quot;/g, '"')
     .replace(/&amp;/g, '&')
     .replace(/&#0?39;/g, "'")
@@ -155,63 +162,94 @@ export function normalizeCharKey(key) {
   return text;
 }
 
+// 桌面端先按名称解析，再按 ID 提交。保留敌人的显示名、独立页面标题及视图。
+const resolvedEnemies = new Map();
+const enemySuffix = /\s*\((?:敌方|敌人)\)$/;
+
+function pageName(name) {
+  return String(name ?? '').trim().replace(/\s*[（(]\s*(敌方|敌人)\s*[）)]$/, '($1)');
+}
+
+function enemyTitles(query) {
+  const base = query.replace(enemySuffix, '');
+  const titles = [query, base + '(敌方)', base + '(敌人)', base];
+  // 只复用已加载的索引，单次查询不触发全站遍历。
+  const matches = Object.values(_enemyIndexCache ?? {}).filter(entry =>
+    entry?.pageTitle && (titles.includes(entry.pageTitle) || entry.name === base));
+  const hit = matches.find(entry => entry.pageTitle === query)
+    ?? matches.find(entry => titles.includes(entry.pageTitle))
+    ?? (matches.length === 1 ? matches[0] : null);
+  if (hit?.pageTitle) titles.unshift(hit.pageTitle);
+  return titles;
+}
+
+async function resolvePage(title, kind, onLog) {
+  const url = WIKI + '/w/' + encodeURIComponent(title);
+  onLog?.('[prts] 抓取页面 ' + url);
+  let html;
+  try {
+    html = (await fetchBytes(url)).toString('utf8');
+  } catch (err) {
+    if (err.status === 404) return null;
+    throw err;
+  }
+
+  if (kind !== 'enemy') {
+    const charId = parseCharIdFromHtml(html);
+    if (/^char_\d+_/i.test(charId)) {
+      return { charId, meta: await fetchMeta(charId, { onLog }), kind: 'char' };
+    }
+  }
+  if (kind !== 'char') {
+    const meta = parseSpineDataFromHtml(html, { enemyOnly: true });
+    if (meta) return { charId: basename(meta.prefix), meta: { ...meta, pageTitle: title }, kind: 'enemy' };
+  }
+  return null;
+}
+
 export async function resolveModelRef({ character, key, enemy, onLog } = {}) {
-  const direct = normalizeCharKey(key);
-  if (direct && isEnemyKey(direct)) {
-    if (onLog) onLog(`[prts] 敌人模型 key: ${direct}（按 SPINEDATA 结构直接构造）`);
-    return { charId: direct, meta: enemyMetaFromKey(direct), kind: 'enemy' };
-  }
-  if (direct && /^char_\d+_/i.test(direct)) {
-    const meta = await fetchMeta(direct, { onLog });
-    return { charId: direct, meta, kind: 'char' };
-  }
-
-  const query = String(enemy ?? character ?? key ?? '').trim();
+  const kind = enemy ? 'enemy' : character ? 'char' : null;
+  const label = kind === 'enemy' ? '敌人' : kind === 'char' ? '干员' : '角色';
+  const query = pageName(enemy || character || key);
   if (!query) throw new Error('需要 --character <干员名> / --enemy <敌人名> 或 --key <模型ID>');
+  if (kind === 'char' && enemySuffix.test(query)) throw new Error('所选类型为干员，请切换到「敌人」后再查询敌方条目。');
 
-  const pageUrl = `${WIKI}/w/${encodeURIComponent(query)}`;
-  if (onLog) onLog(`[prts] 抓取页面 ${pageUrl}`);
-  const html = (await fetchBytes(pageUrl)).toString('utf8');
-
-  // 干员/敌方领袖（如 弑君者 char_1502_crosly）：spine-root data-id -> meta.json
-  const charId = parseCharIdFromHtml(html);
-  if (charId) {
-    if (onLog) onLog(`[prts] 干员模型 ID: ${charId}`);
-    const meta = await fetchMeta(charId, { onLog });
-    return { charId, meta, kind: 'char' };
-  }
-  // 普通敌人（如 霜星 enemy_1505_frstar）：SPINEDATA 内嵌元数据
-  const spinedata = parseSpineDataFromHtml(html);
-  if (spinedata) {
-    const enemyId = String(spinedata.prefix ?? '').replace(/\/+$/, '').split('/').pop() || query;
-    if (onLog) onLog(`[prts] 敌人模型（SPINEDATA）: ${enemyId}`);
-    return { charId: enemyId, meta: spinedata, kind: 'enemy' };
+  const direct = normalizeCharKey(key || query);
+  const idKind = isEnemyKey(direct) ? 'enemy' : /^char_\d+_/i.test(direct) ? 'char' : null;
+  if (idKind) {
+    if (kind && kind !== idKind) throw new Error('模型 ID「' + direct + '」与所选类型「' + label + '」不符，请切换类型或更换 ID。');
+    if (idKind === 'char') return { charId: direct, meta: await fetchMeta(direct, { onLog }), kind: idKind };
+    const hit = _enemyIndexCache?.[direct];
+    const meta = resolvedEnemies.get(direct) ?? enemyMetaFromKey(direct);
+    if (hit && meta.name === direct) Object.assign(meta, { name: hit.name, pageTitle: hit.pageTitle });
+    return { charId: direct, meta, kind: idKind };
   }
 
-  // 页面可能是重定向/消歧义页：用 MediaWiki 搜索找到精确标题后再试一次
-  if (onLog) onLog('[prts] 页面没有模型挂载点，尝试 MediaWiki 搜索...');
-  const api = `${WIKI}/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=10&format=json`;
+  const tried = new Set();
+  async function tryTitle(title, fromSearch = false) {
+    if (!title || tried.has(title)) return null;
+    tried.add(title);
+    const ref = await resolvePage(title, kind, onLog);
+    if (!ref) return null;
+    // 搜索结果可能只是提到了该角色，如以领袖命名的小队。
+    if (fromSearch && pageName(ref.meta.name).replace(enemySuffix, '') !== query.replace(enemySuffix, '')) return null;
+    if (ref.kind === 'enemy') resolvedEnemies.set(ref.charId, ref.meta);
+    onLog?.('[prts] 命中「' + title + '」 ' + ref.charId);
+    return ref;
+  }
+
+  for (const title of kind === 'enemy' ? enemyTitles(query) : [query]) {
+    const ref = await tryTitle(title);
+    if (ref) return ref;
+  }
+
+  const api = WIKI + '/api.php?action=query&list=search&srsearch=' + encodeURIComponent(query) + '&srlimit=10&format=json';
   const res = JSON.parse((await fetchBytes(api)).toString('utf8'));
-  const hits = (res?.query?.search ?? []).map((s) => s.title);
-  for (const title of hits) {
-    const html2 = (await fetchBytes(`${WIKI}/w/${encodeURIComponent(title)}`)).toString('utf8');
-    const hitCharId = parseCharIdFromHtml(html2);
-    if (hitCharId) {
-      if (onLog) onLog(`[prts] 通过搜索命中干员页面「${title}」`);
-      const meta = await fetchMeta(hitCharId, { onLog });
-      return { charId: hitCharId, meta, kind: 'char' };
-    }
-    const hitSpine = parseSpineDataFromHtml(html2);
-    if (hitSpine) {
-      if (onLog) onLog(`[prts] 通过搜索命中敌人页面「${title}」`);
-      const enemyId = String(hitSpine.prefix ?? '').replace(/\/+$/, '').split('/').pop() || title;
-      return { charId: enemyId, meta: hitSpine, kind: 'enemy' };
-    }
+  for (const { title } of res?.query?.search ?? []) {
+    const ref = await tryTitle(title, true);
+    if (ref) return ref;
   }
-  throw new Error(
-    `无法在 PRTS 找到「${query}」的模型（页面无 #spine-root / SPINEDATA）。` +
-      `可尝试: --key char_002_amiya 或 --key enemy_1505_frstar 直接指定模型 ID。`,
-  );
+  throw new Error('未在 PRTS 找到「' + query + '」的' + label + '模型，请检查类型、名称或直接输入模型 ID。');
 }
 
 export async function resolveCharId({ character, key, onLog } = {}) {
@@ -376,11 +414,12 @@ async function downloadView({ charId, meta, kind, skinKey, viewKey, file, target
 
 async function writeMetaAndEnrich({ charId, meta, kind, targetDir, onLog = console.log }) {
   try {
-    await writeFile(join(targetDir, 'meta.json'), JSON.stringify({ charId, name: meta.name ?? charId, kind, prefix: meta.prefix, skin: meta.skin, fetchedAt: new Date().toISOString() }, null, 2));
+    await writeFile(join(targetDir, 'meta.json'), JSON.stringify({ charId, name: meta.name ?? charId, pageTitle: meta.pageTitle, kind, prefix: meta.prefix, skin: meta.skin, fetchedAt: new Date().toISOString() }, null, 2));
   } catch (metaErr) { if (onLog) onLog(META_FAIL + metaErr.message); }
   try {
     const { enrichCharMeta, enrichEnemyMeta } = await import('./info.mjs');
-    const extra = kind === 'char' ? await enrichCharMeta(charId) : (meta.name && meta.name !== charId ? await enrichEnemyMeta(meta.name) : null);
+    const title = meta.pageTitle || meta.name;
+    const extra = kind === 'char' ? await enrichCharMeta(charId) : (title && title !== charId ? await enrichEnemyMeta(title) : null);
     if (extra && extra.info && Object.keys(extra.info).length) {
       const info = extra.info;
       const merged = { charId, name: meta.name ?? charId, kind, prefix: meta.prefix, skin: meta.skin, fetchedAt: new Date().toISOString() };

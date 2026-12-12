@@ -124,14 +124,13 @@ export async function enrichAllLocal(assetsDir, { onLog = () => {} } = {}) {
         onLog('[enrich] ' + dir + ': 拉取 meta 失败 ' + e.message);
       }
     }
-    if (!meta && enemy) {
-      // 敌人目录无 meta.json：按 SPINEDATA 结构构造，并尝试反查中文名
+    if (enemy && !meta?.pageTitle) {
+      // 老版本可能只保存了显示名。同名干员与敌人使用不同的 Wiki 标题。
       try {
         const { enemyMetaFromKey, enemyNameFromId } = await import('./prts.mjs');
-        meta = enemyMetaFromKey(charId);
+        meta ??= enemyMetaFromKey(charId);
         const found = await enemyNameFromId(charId, { onLog });
         if (found) { meta.name = found.name; meta.pageTitle = found.pageTitle; }
-        else { meta.name = charId; }
         meta.kind = 'enemy';
       } catch (e) {
         onLog('[enrich] ' + dir + ': 敌人 meta 构造失败 ' + e.message);
@@ -141,7 +140,8 @@ export async function enrichAllLocal(assetsDir, { onLog = () => {} } = {}) {
     let extra = null;
     try {
       if (enemy || meta.kind === 'enemy') {
-        extra = meta.name && meta.name !== charId ? await enrichEnemyMeta(meta.name) : null;
+        const title = meta.pageTitle || meta.name;
+        extra = title && title !== charId ? await enrichEnemyMeta(title) : null;
       } else {
         extra = await enrichCharMeta(charId);
       }
