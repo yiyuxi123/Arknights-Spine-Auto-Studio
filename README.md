@@ -141,7 +141,9 @@ start-desktop.cmd          # 已装 Electron 时自动以桌面窗口启动
 - **敌人模型**：`--enemy 霜星` 或 `--key enemy_1505_frstar`（`enemy_*` 前缀直达）。
   普通敌人（霜星/爱国者…）页面没有 meta.json，抓取器自动解析页面内嵌的
   `<span id="SPINEDATA">` JSON（`enemy_spine/<id>/` 前缀 + 「默认 → 战斗」视图）并下载三件套；
-  敌方领袖/精英（如 弑君者 `char_1502_crosly`）走干员流程，同样支持 `--list-skins`/`--skin`。
+  同名角色按所选类型解析。例如在桌面端选择「敌人」并输入「弑君者」，或使用 `--enemy 弑君者`，
+  会命中敌方 `enemy_1502_crowns`（战斗）。选择「干员 / 异格」或使用 `--character 弑君者`
+  会命中干员 `char_1502_crosly`。名称、类型或 ID 不匹配时会提示核对。
 - **异格与多皮肤**：异格干员（如 近卫阿米娅 `char_1001_amiya2`）有独立模型 ID，按名称搜索
   自动命中；多皮肤在 meta.json 的 `skin` 字段中枚举（阿米娅 4 套、弑君者 2 套…），
   `--skin` 指定、`--list-skins` 预览。
@@ -158,7 +160,7 @@ start-desktop.cmd          # 已装 Electron 时自动以桌面窗口启动
 | `fetch --character 阿米娅` | 从 Ark-Models 镜像下载角色的 .png/.atlas/.skel |
 
 | `fetch --source prts --character 阿米娅` | 从 PRTS Wiki 抓取官方三件套（`--skin`/`--view`/`--list-skins`/`--force`） |
-| `fetch --source prts --enemy 霜星` | 抓取敌人三件套（普通敌人走 SPINEDATA，敌方领袖走干员流程，可 `--list-skins`） |
+| `fetch --source prts --enemy 霜星` | 仅解析敌人模型，支持同名敌方条目和 `--list-skins` |
 
 | `run --prompt "..."` | 端到端：编排 + 高清化 + 渲染 + 导出 |
 | `upscale --atlas a.atlas --png a.png --scale 2` | 单独执行 atlas+PNG 同步放大（原工具的增强版 CLI） |
@@ -307,6 +309,7 @@ node test/xcheck-fixture.mjs   # 官方解析器交叉解析本仓库 fixture
 node test/upscale.mjs          # atlas 同步放大 + Lanczos3 高清化（含端到端）
 node test/zip.mjs              # 引擎安装器的 zip 解压与路径穿越防护
 node test/prts.mjs            # PRTS 解析函数单测（parseCharId/SPINEDATA/isEnemyKey/pickSkinView/listAtlasPages）
+node --test test/prts-resolve.mjs  # 离线验证同名消歧、搜索回退、类型约束和 ID 复用
 node test/gif-transparency.mjs # GIF 透明+循环回归（GCE disposal=2、NETSCAPE2.0、LZW 独立解码）
 
 node test/desktop-ui.mjs      # 桌面 UI 冒烟（需先启动 desktop/server.mjs，无头 Chrome 加载+解析敌人）
