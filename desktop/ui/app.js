@@ -477,34 +477,50 @@ $('#btn-goto-tl').addEventListener('click', () => showTab('timeline'));
 $('#btn-hi-goto-tl').addEventListener('click', () => showTab('timeline'));
 $('#btn-goto-hi').addEventListener('click', () => showTab('hi'));
 
+// A response belongs only to the input and kind that started the lookup.
+let resolveRevision = 0;
+function clearResolution() {
+  resolveRevision++;
+  state.resolve = null;
+  state.fetchViews = null;
+  $('#resolve-out').textContent = '';
+  $('#skin-row').hidden = true;
+  $('#fetch-done').hidden = true;
+  $('#f-skin').replaceChildren();
+  $('#f-view').replaceChildren();
+}
+for (const radio of $$('input[name=kind]')) radio.addEventListener('change', clearResolution);
+for (const field of $$('#f-name, #f-key')) {
+  field.addEventListener('input', () => {
+    if (field.value.trim()) $(field.id === 'f-name' ? '#f-key' : '#f-name').value = '';
+    clearResolution();
+  });
+}
+
 $('#btn-resolve').addEventListener('click', async () => {
+  clearResolution();
+  const revision = resolveRevision;
+  const kind = $('input[name=kind]:checked').value;
   const query = $('#f-name').value.trim() || $('#f-key').value.trim();
   if (!query) { $('#resolve-out').textContent = '❌ 请输入名称或模型 ID'; return; }
   const btn = $('#btn-resolve');
   btn.disabled = true;
   $('#resolve-out').textContent = '⏳ 解析中…';
   try {
-    const { jobId } = await api('/api/resolve', { query, enemy: document.querySelector('input[name=kind]:checked').value === 'enemy' });
+    const { jobId } = await api('/api/resolve', { query, enemy: kind === 'enemy' });
     const result = await waitJob(jobId);
+    if (revision !== resolveRevision) return;
+    if (result.kind !== kind) throw new Error('返回的模型与所选类型不符，请核对名称或模型 ID。');
     state.resolve = result;
-    $('#resolve-out').innerHTML = '✅ ' + (result.kind === 'enemy' ? '敌人' : '角色') + '：<b>' + escapeHtml(result.name) + '</b>（' + escapeHtml(result.charId) + '） · ' + result.skins.length + ' 套皮肤';
+    $('#resolve-out').innerHTML = '✅ ' + (result.kind === 'enemy' ? '敌人' : '干员') + '：<b>' + escapeHtml(result.name) + '</b>（' + escapeHtml(result.charId) + '） · ' + result.skins.length + ' 套皮肤';
     $('#skin-row').hidden = !result.skins.length;
     fillSkins(result.skins);
-    $('#fetch-done').hidden = true;
   } catch (err) {
-    $('#resolve-out').textContent = '❌ ' + err.message;
+    if (revision === resolveRevision) $('#resolve-out').textContent = '❌ ' + err.message;
   } finally {
     btn.disabled = false;
   }
 });
-
-function autoFillView(skin) {
-  const views = Object.keys(skin.views || {});
-  if (!views.length) return;
-  const prefer = ['基建', 'battle', '正面', 'front', 'build'];
-  const hit = prefer.find((p) => views.includes(p)) || views[0];
-  $('#f-view').value = hit;
-}
 
 function fillSkins(skins) {
   const sel = $('#f-skin');
@@ -512,7 +528,7 @@ function fillSkins(skins) {
   for (const s of skins) {
     sel.add(new Option(s.skin, s.skin));
   }
-  autoFillView(skins[0] || { views: {} });
+  if (skins.some(s => s.skin === '默认')) sel.value = '默认';
   fillViews(sel.value);
 }
 
@@ -522,6 +538,8 @@ function fillViews(skinName) {
   sel.innerHTML = '';
   for (const v of s?.views || []) sel.add(new Option(v.view, v.view));
   if (!sel.options.length) sel.add(new Option('默认', ''));
+  const preferred = state.resolve?.kind === 'enemy' ? '战斗' : '基建';
+  if (s?.views.some(v => v.view === preferred)) sel.value = preferred;
 }
 
 $('#f-skin').addEventListener('change', () => fillViews($('#f-skin').value));
@@ -545,6 +563,7 @@ async function fetchModel(force) {
     });
     const result = await waitJob(jobId);
     await refreshState();
+    if (state.resolve !== r) return;
     state.fetchViews = Array.isArray(result.views) ? result.views : null;
     const skelBase = String(result.files?.skel || '').split(/[\\/]/).pop().replace(/\.skel$/, '');
     const m = state.models.find((x) => x.id === result.charId + '|' + skelBase) || state.models.find((x) => x.groupId === result.charId);
@@ -694,6 +713,10 @@ function bindFilterSelects() {
     el.onchange = () => { state.modelFilter[key] = el.value; renderModels(); };
   }
 }
+// 模型卡片会随搜索重建，统一处理缩略图加载失败，避免使用内联脚本。
+$('#model-list').addEventListener('error', (event) => {
+  if (event.target.matches('img.m-avatar, img.skin-thumb')) event.target.remove();
+}, true);
 function renderModels() {
   const box = $('#model-list');
   if (!state.models.length) {
@@ -742,7 +765,7 @@ function renderModels() {
         const head = document.createElement('div');
         head.className = 'mh';
         head.innerHTML =
-          (avatar ? '<img class="m-avatar" src="' + avatar + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : '') +
+          (avatar ? '<img class="m-avatar" src="' + avatar + '" alt="" loading="lazy">' : '') +
           '<div class="mh-main"><div class="name">' + escapeHtml(first.name) +
           (first.kind === 'enemy' ? '<span class="tag enemy">' + escapeHtml(first.enemyLevel || '敌人') + '</span>' : '<span class="tag">' + escapeHtml(first.class || modelKindTag(first)) + '</span>') +
           rarityStars(first.rarity) + '</div>' +
@@ -769,7 +792,7 @@ function renderModels() {
           sec2.className = 'm-skin' + (selEntry && selEntry.skinLabel === sk ? ' open' : '');
           const skinFile = first.art && first.art.skins && first.art.skins[sk];
           sec2.innerHTML = '<div class="m-skin-name">' +
-            (skinFile ? '<img class="skin-thumb" src="/assets/' + encodeURIComponent(first.groupId) + '/art/' + encodeURIComponent(skinFile) + '" loading="lazy" onerror="this.style.display=\'none\'">' : '') +
+            (skinFile ? '<img class="skin-thumb" src="/assets/' + encodeURIComponent(first.groupId) + '/art/' + encodeURIComponent(skinFile) + '" loading="lazy">' : '') +
             escapeHtml(sk) + '<span class="muted">' + bySkin.get(sk).length + ' 个视图</span></div>';
           const rows = document.createElement('div');
           rows.className = 'm-views';
