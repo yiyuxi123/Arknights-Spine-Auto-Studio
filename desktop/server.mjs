@@ -606,10 +606,13 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && pathname === '/api/resolve') {
     const body = await readBody(req);
     const query = String(body.query ?? '').trim();
-    const enemy = !!body.enemy;
+    const enemy = body.enemy ?? /^enemy_/i.test(query);
     if (!query) return sendError(res, new Error('请输入名称或模型 ID'));
     const jobId = enqueue('resolve', async () => {
-      const ref = await resolveModelRef({ enemy: enemy ? query : undefined, character: enemy ? undefined : query, key: /^(char_|enemy_)/i.test(query) ? query : undefined, onLog: (m) => console.log(m) });
+      const ref = await resolveModelRef({
+        ...(enemy ? { enemy: query } : { character: query }),
+        onLog: (m) => console.log(m),
+      });
       const skins = Object.entries(ref.meta?.skin ?? {}).map(([skin, views]) => ({
         skin,
         views: Object.entries(views ?? {}).map(([view, v]) => ({ view, file: v?.file ?? '' })),
